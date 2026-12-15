@@ -8,7 +8,49 @@ import hashlib
 import shutil
 from pathlib import Path
 
+def get_attenuation(filename):
+    match = re.search(r"_a(\d{4})_T", filename.name)
 
+    if match is None:
+        raise ValueError(f"No attenuation code found in {filename}")
+
+    attenuation_factors = {
+        "0001": 1.0,
+        "0011": 10.0,
+    }
+    return attenuation_factors[match.group(1)]
+
+def get_temperature(filename):
+    match = re.search(r"_T(\d+)K_", filename.name)
+
+    if match is None:
+        raise ValueError(f"No temperature found in {filename}")
+
+    return int(match.group(1))
+
+def load_normalized_scan(scan_number):
+    files = sorted(base_dir.glob(f"A{scan_number:04d}_*.hdf"))
+
+    if not files:
+        raise FileNotFoundError(f"Scan {scan_number} not found")
+
+    data_file = files[0]
+    temperature = get_temperature(data_file)
+
+    xf = XpcsFile(data_file)
+    q, Iq, xlabel, ylabel = xf.get_saxs1d_data()
+
+    exposure = xf.t1
+    attenuation = get_attenuation(data_file)
+
+    I = Iq[0] * attenuation / exposure
+
+    print(f"Scan {scan_number}: exposure = {exposure:.6g} s, "
+          f"attenuation = {attenuation}, "
+          f"T = {temperature} K")
+
+    return q, I, temperature
+           
 def load_dataset_segments(file_number, base_dir):
     """
     Find all segment files for one scan, open segment 0 as the reference
