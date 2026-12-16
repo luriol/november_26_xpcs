@@ -27,14 +27,8 @@ def get_temperature(filename):
         raise ValueError(f"No temperature found in {filename}")
 
     return int(match.group(1))
+def load_normalized_file(data_file):
 
-def load_normalized_scan(scan_number):
-    files = sorted(base_dir.glob(f"A{scan_number:04d}_*.hdf"))
-
-    if not files:
-        raise FileNotFoundError(f"Scan {scan_number} not found")
-
-    data_file = files[0]
     temperature = get_temperature(data_file)
 
     xf = XpcsFile(data_file)
@@ -45,12 +39,22 @@ def load_normalized_scan(scan_number):
 
     I = Iq[0] * attenuation / exposure
 
-    print(f"Scan {scan_number}: exposure = {exposure:.6g} s, "
+    print(f"{data_file.name}: exposure = {exposure:.6g} s, "
           f"attenuation = {attenuation}, "
           f"T = {temperature} K")
 
     return q, I, temperature
-           
+
+
+def load_normalized_scan(scan_number):
+
+    files = sorted(base_dir.glob(f"A{scan_number:04d}_*.hdf"))
+
+    if not files:
+        raise FileNotFoundError(f"Scan {scan_number} not found")
+
+    return load_normalized_file(files[0])
+
 def load_dataset_segments(file_number, base_dir):
     """
     Find all segment files for one scan, open segment 0 as the reference
@@ -965,3 +969,186 @@ def plot_I_vs_phi_by_static_qbin(
     fig.tight_layout()
 
     return fig, ax
+
+from pathlib import Path
+import numpy as np
+
+SAXS_METADATA = [
+    "sqlist",
+    "sqmap",
+    "mask",
+    "bcx",
+    "bcy",
+    "det_dist",
+    "pixel_size",
+    "X_energy",
+    "splist",
+    "static_num_pts",
+    "map_names",
+    "map_units",
+]
+
+
+def average_saxs_scans(scan_numbers, base_dir, file_filter=None):
+
+    base_dir = Path(base_dir)
+    scan_numbers = list(scan_numbers)
+
+    I_scans = []
+    temperatures = []
+    exposures = []
+    attenuations = []
+    filenames = []
+    acquisition_scan_numbers = []
+
+    q_ref = None
+    metadata = None
+    sum_2d = None
+    count_2d = None
+
+    for scan_number in scan_numbers:
+        files = sorted(base_dir.glob(f"A{scan_number:04d}_*.hdf"))
+
+        if file_filter is not None:
+            files = [f for f in files if file_filter(f)]
+
+        if not files:
+            raise FileNotFoundError(
+                f"Scan {scan_number} not found"
+            )
+
+        for data_file in files:
+
+            attenuation = get_attenuation(data_file)
+
+            # Exclude scans with incorrect detector configuration
+            if attenuation == 10.0:
+                print(f"Skipping {data_file.name}: "
+                    "incorrect detector configuration")
+                continue
+
+            xf = XpcsFile(data_file)
+
+            temperature = get_temperature(data_file)
+            exposure = xf.t1
+
+            norm_factor = attenuation / exposure
+
+            # Normalized 1D SAXS
+            q, Iq, _, _ = xf.get_saxs1d_data()
+            I_1d = np.asarray(Iq[0], dtype=np.float64)
+            I_1d *= norm_factor
+
+            # Normalized 2D SAXS
+            I_2d = np.asarray(
+                xf.saxs_2d, dtype=np.float64
+            )
+            I_2d *= norm_factor
+
+            # Save shared metadata from the first file
+            if metadata is None:
+
+                metadata = {
+                    key: np.array(getattr(xf, key), copy=True)
+                    for key in SAXS_METADATA
+                }
+
+                q_ref = np.array(q, copy=True)
+
+                sum_2d = np.zeros_like(I_2d)
+                count_2d = np.zeros(I_2d.shape, dtype=np.uint32)
+
+            else:
+
+                # Verify that metadata are identical
+                for key in SAXS_METADATA:
+
+                    if not np.array_equal(
+                        metadata[key], getattr(xf, key)
+                    ):
+                        raise ValueError(
+                            f"Metadata mismatch: {key} "
+                            f"in {data_file.name}"
+                        )
+
+                if not np.array_equal(q_ref, q):
+                    raise ValueError(
+                        f"q grid mismatch in {data_file.name}"
+                    )
+
+            # Accumulate 2D data, ignoring nonfinite values
+            valid = np.isfinite(I_2d)
+
+            np.add(sum_2d, I_2d,
+                   out=sum_2d, where=valid)
+
+            count_2d += valid
+
+            # Retain individual 1D curves and metadata
+            I_scans.append(I_1d)
+            temperatures.append(temperature)
+            exposures.append(exposure)
+            attenuations.append(attenuation)
+            filenames.append(data_file.name)
+            acquisition_scan_numbers.append(scan_number)
+
+            print(f"{data_file.name}: "
+                  f"T = {temperature} K, "
+                  f"exposure = {exposure:.6g} s, "
+                  f"attenuation = {attenuation}")
+
+            del xf, I_2d
+
+    if not I_scans:
+        raise ValueError("No acquisitions found")
+
+    # Calculate average 1D SAXS
+    I_scans = np.array(I_scans)
+
+    I_avg = np.nanmean(I_scans, axis=0)
+    n_valid = np.sum(np.isfinite(I_scans), axis=0)
+
+    if len(I_scans) > 1:
+        I_std = np.nanstd(I_scans, axis=0, ddof=1)
+    else:
+        I_std = np.full_like(I_avg, np.nan)
+
+    I_sem = I_std / np.sqrt(np.maximum(n_valid, 1))
+
+    # Calculate average 2D SAXS
+    saxs_2d_avg = np.full_like(sum_2d, np.nan)
+
+    np.divide(
+        sum_2d,
+        count_2d,
+        out=saxs_2d_avg,
+        where=count_2d > 0
+    )
+
+    # Assemble results into a dictionary
+    results = {
+        "q": q_ref,
+        "I_scans": I_scans,
+        "I_avg": I_avg,
+        "I_std": I_std,
+        "I_sem": I_sem,
+        "n_valid": n_valid,
+        "saxs_2d_avg": saxs_2d_avg,
+        "n_valid_2d": count_2d,
+        "temperatures": np.array(temperatures),
+        "T_avg": np.mean(temperatures),
+        "T_std": np.std(temperatures),
+        "exposures": np.array(exposures),
+        "attenuations": np.array(attenuations),
+        "filenames": np.array(filenames),
+        "acquisition_scan_numbers":np.array(acquisition_scan_numbers),
+        "n_acquisitions": len(I_scans),
+        "requested_scan_numbers": np.array(scan_numbers),
+        "scan_numbers": np.unique(acquisition_scan_numbers),
+        "n_scans": len(np.unique(acquisition_scan_numbers))
+    }
+
+    # Add one copy of the shared metadata
+    results.update(metadata)
+
+    return results
