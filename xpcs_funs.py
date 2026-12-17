@@ -287,7 +287,10 @@ def make_phi_boxcar_rejection_mask(
     sqmap = np.asarray(xf.sqmap)
     mask = np.asarray(xf.mask) > 0
     q = np.asarray(xf.sqlist)
-    phi = np.asarray(xf.qmap.qmap["phi"])
+    phi = np.mod(
+        np.asarray(xf.qmap.qmap["phi"], dtype=float),
+        360.0
+    )
 
     n_bins = len(q)
 
@@ -907,6 +910,7 @@ def plot_I_vs_phi_by_static_qbin(
     alpha=0.5,
     markersize=2,
     figsize=(10, 6),
+    stride=20,
 ):
     """
     Plot SAXS intensity I versus phi for each static q-bin.
@@ -952,14 +956,14 @@ def plot_I_vs_phi_by_static_qbin(
             phi_vals = phi_vals[order]
             vals = vals[order]
 
-        ax.plot(
-            phi_vals,
-            vals,
-            ".",
-            markersize=markersize,
-            alpha=alpha,
-            label=f"q{q_label}: {q[q_index]:.4g}"
-        )
+            ax.plot(
+                phi_vals[::stride],
+                vals[::stride],
+                ".",
+                markersize=markersize,
+                alpha=alpha,
+                label=f"q{q_label}: {q[q_index]:.4g}"
+            )
 
     ax.set_xlabel(r"$\phi$")
     ax.set_ylabel("Intensity I")
